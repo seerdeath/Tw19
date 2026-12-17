@@ -1,0 +1,614 @@
+extends Node
+
+# Authoritative Twenty-One server: plain HTTP health checks and JSON over WebSocket on one port.
+# The match engine runs only here; each client receives its own view with seat 0 meaning "you".
+
+const MatchEngine = preload("res://scripts/match_engine.gd")
+const WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+const CODE_LENGTH = 5
+const PRESETS = ["duel", "classic", "hardcore", "madness", "pure"]
+const MAX_CONNECTIONS = 400
+const MAX_ROOMS = 150
+const MAX_MESSAGE_BYTES = 4096
+const MAX_HEADER_BYTES = 8192
+const MAX_FAILED_JOINS = 8
+const MAX_NAME_LENGTH = 14
+const DEFAULT_NAME = "Игрок"
+
+var turn_seconds = 30.0
+var reconnect_seconds = 60.0
+var continue_seconds = 12.0
+var idle_continue_seconds = 45.0
+var room_idle_seconds = 1800.0
+var handshake_seconds = 10.0
+var tcp = TCPServer.new()
+var crypto = Crypto.new()
+var connections = {}
+var rooms = {}
+var next_connection_id = 1
+var matches_started = 0
+
+func start(port: int, bind_address: String = "*") -> int:
+	return tcp.listen(port, bind_address)
+
+func stop() -> void:
+	for connection_id in connections.keys():
+		_close_stream(connections[connection_id])
+	connections.clear()
+	rooms.clear()
+	tcp.stop()
+
+func _process(delta: float) -> void:
+	while tcp.is_connection_available():
+		var stream = tcp.take_connection()
+		if connections.size() >= MAX_CONNECTIONS:
+			stream.disconnect_from_host()
+			continue
+		stream.set_no_delay(true)
+		connections[next_connection_id] = {"id": next_connection_id, "stream": stream, "buffer": PackedByteArray(), "fragments": PackedByteArray(), "open": false, "age": 0.0, "room": "", "seat": -1, "failed_joins": 0}
+		next_connection_id += 1
+	for connection_id in connections.keys():
+		if connections.has(connection_id):
+			_poll_connection(connections[connection_id], delta)
+	for code in rooms.keys():
+		if rooms.has(code):
+			_tick_room(rooms[code], delta)
+
+# ---------- transport ----------
+
+func _poll_connection(connection: Dictionary, delta: float) -> void:
+	var stream = connection["stream"] as StreamPeerTCP
+	stream.poll()
+	if stream.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+		_drop(connection)
+		return
+	var available = stream.get_available_bytes()
+	if available > 0:
+		var chunk = stream.get_partial_data(available)
+		if chunk[0] != OK:
+			_drop(connection)
+			return
+		connection["buffer"].append_array(chunk[1])
+	if connection["open"]:
+		_read_frames(connection)
+		return
+	connection["age"] += delta
+	if connection["age"] > handshake_seconds or connection["buffer"].size() > MAX_HEADER_BYTES:
+		_drop(connection)
+		return
+	_try_handshake(connection)
+
+func _try_handshake(connection: Dictionary) -> void:
+	var text = (connection["buffer"] as PackedByteArray).get_string_from_ascii()
+	var header_end = text.find("\r\n\r\n")
+	if header_end < 0:
+		return
+	var lines = text.substr(0, header_end).split("\r\n")
+	var request = lines[0].split(" ")
+	var headers = {}
+	for index in range(1, lines.size()):
+		var separator = lines[index].find(":")
+		if separator > 0:
+			headers[lines[index].substr(0, separator).strip_edges().to_lower()] = lines[index].substr(separator + 1).strip_edges()
+	var stream = connection["stream"] as StreamPeerTCP
+	var key = String(headers.get("sec-websocket-key", ""))
+	if String(headers.get("upgrade", "")).to_lower() == "websocket" and not key.is_empty():
+		var hashing = HashingContext.new()
+		hashing.start(HashingContext.HASH_SHA1)
+		hashing.update((key + WEBSOCKET_GUID).to_ascii_buffer())
+		var accept = Marshalls.raw_to_base64(hashing.finish())
+		stream.put_data(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n" % accept).to_ascii_buffer())
+		connection["open"] = true
+		connection["buffer"] = (connection["buffer"] as PackedByteArray).slice(header_end + 4)
+		_read_frames(connection)
+		return
+	var path = request[1] if request.size() > 1 else "/"
+	var known = path == "/" or path.begins_with("/healthz")
+	var body = JSON.stringify({"ok": true, "service": "twenty-one", "rooms": rooms.size(), "connections": connections.size() - 1, "matches": matches_started, "quick_waiting": _quick_waiting()}) if known else "not found"
+	var status_line = "200 OK" if known else "404 Not Found"
+	var response = "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % [status_line, "application/json" if known else "text/plain", body.to_utf8_buffer().size()]
+	if request[0] != "HEAD":
+		response += body
+	stream.put_data(response.to_utf8_buffer())
+	_drop(connection)
+
+func _read_frames(connection: Dictionary) -> void:
+	while connections.has(connection["id"]):
+		var buffer = connection["buffer"] as PackedByteArray
+		if buffer.size() < 2:
+			return
+		var final_frame = (buffer[0] & 0x80) != 0
+		var opcode = buffer[0] & 0x0f
+		var masked = (buffer[1] & 0x80) != 0
+		var length = buffer[1] & 0x7f
+		var offset = 2
+		if length == 126:
+			if buffer.size() < 4:
+				return
+			length = (buffer[2] << 8) | buffer[3]
+			offset = 4
+		elif length == 127:
+			if buffer.size() < 10:
+				return
+			length = 0
+			for index in range(2, 10):
+				length = (length << 8) | buffer[index]
+			offset = 10
+		if not masked or length < 0 or length > MAX_MESSAGE_BYTES:
+			_drop(connection)
+			return
+		if buffer.size() < offset + 4 + length:
+			return
+		var payload = buffer.slice(offset + 4, offset + 4 + length)
+		for index in range(length):
+			payload[index] = payload[index] ^ buffer[offset + (index % 4)]
+		connection["buffer"] = buffer.slice(offset + 4 + length)
+		match opcode:
+			0x8:
+				_send_frame(connection, 0x8, PackedByteArray())
+				_drop(connection)
+			0x9:
+				_send_frame(connection, 0xA, payload)
+			0x0, 0x1:
+				var fragments: PackedByteArray = connection["fragments"]
+				fragments.append_array(payload)
+				connection["fragments"] = fragments
+				if fragments.size() > MAX_MESSAGE_BYTES:
+					_drop(connection)
+				elif final_frame:
+					var text = fragments.get_string_from_utf8()
+					connection["fragments"] = PackedByteArray()
+					_on_text(connection, text)
+
+func _send_frame(connection: Dictionary, opcode: int, payload: PackedByteArray) -> void:
+	var header = PackedByteArray([0x80 | opcode])
+	var length = payload.size()
+	if length < 126:
+		header.append(length)
+	elif length < 65536:
+		header.append_array(PackedByteArray([126, (length >> 8) & 0xff, length & 0xff]))
+	else:
+		header.append(127)
+		for shift in [56, 48, 40, 32, 24, 16, 8, 0]:
+			header.append((length >> shift) & 0xff)
+	header.append_array(payload)
+	if (connection["stream"] as StreamPeerTCP).put_data(header) != OK:
+		_drop(connection)
+
+func _send(connection_id: int, message: Dictionary) -> void:
+	if connections.has(connection_id) and connections[connection_id]["open"]:
+		_send_frame(connections[connection_id], 0x1, JSON.stringify(message).to_utf8_buffer())
+
+func _close_stream(connection: Dictionary) -> void:
+	(connection["stream"] as StreamPeerTCP).disconnect_from_host()
+
+func _drop(connection: Dictionary) -> void:
+	if not connections.has(connection["id"]):
+		return
+	connections.erase(connection["id"])
+	_close_stream(connection)
+	if rooms.has(connection["room"]):
+		_seat_disconnected(rooms[connection["room"]], connection["seat"])
+
+# ---------- protocol ----------
+
+func _on_text(connection: Dictionary, text: String) -> void:
+	var parser = JSON.new()
+	var message = parser.data if parser.parse(text) == OK else null
+	if typeof(message) != TYPE_DICTIONARY:
+		_error(connection, "bad_message", "Сообщение не распознано.")
+		return
+	if rooms.has(connection["room"]):
+		rooms[connection["room"]]["idle"] = 0.0
+	match String(message.get("t", "")):
+		"profile":
+			_profile_request(connection, message)
+		"ping":
+			_send(connection["id"], {"t": "pong"})
+		"create":
+			_create_room(connection, message)
+		"join":
+			_join_room(connection, message)
+		"quick":
+			_quick_match(connection, message)
+		"resume":
+			_resume(connection, message)
+		"action":
+			_player_action(connection, message)
+		"continue":
+			_player_continue(connection)
+		"leave":
+			_leave(connection)
+		_:
+			_error(connection, "bad_message", "Неизвестная команда.")
+
+func _error(connection: Dictionary, code: String, text: String) -> void:
+	_send(connection["id"], {"t": "error", "code": code, "message": text})
+
+func _new_code() -> String:
+	for attempt in range(50):
+		var code = ""
+		for byte in crypto.generate_random_bytes(CODE_LENGTH):
+			code += CODE_ALPHABET[byte % CODE_ALPHABET.length()]
+		if not rooms.has(code):
+			return code
+	return ""
+
+static func clean_name(value) -> String:
+	var text = ""
+	for character in str(value).strip_edges():
+		if character.unicode_at(0) >= 32 and text.length() < MAX_NAME_LENGTH:
+			text += character
+	text = text.strip_edges()
+	return text if not text.is_empty() else DEFAULT_NAME
+
+func _quick_waiting() -> int:
+	var waiting = 0
+	for code in rooms:
+		if rooms[code]["quick"] and rooms[code]["game"] == null:
+			waiting += 1
+	return waiting
+
+func _new_seat(connection_id: int, player_name: String, profile_token: String = "") -> Dictionary:
+	return {"connection": connection_id, "profile_token": profile_token, "name": player_name, "token": crypto.generate_random_bytes(16).hex_encode(), "away": -1.0, "ready": false, "left": false}
+
+func _create_room(connection: Dictionary, message: Dictionary, quick: bool = false) -> void:
+	if not String(connection["room"]).is_empty():
+		_error(connection, "in_room", "Вы уже в комнате.")
+		return
+	var code = _new_code() if rooms.size() < MAX_ROOMS else ""
+	if code.is_empty():
+		_error(connection, "busy", "Сервер переполнен, попробуйте позже.")
+		return
+	var preset = String(message.get("preset", "duel"))
+	if not PRESETS.has(preset):
+		preset = "duel"
+	var room = {"code": code, "preset": preset, "quick": quick, "game": null, "seats": [_new_seat(connection["id"], clean_name(message.get("name", "")), _profile_token(message))], "rev": 0, "turn_left": turn_seconds, "turn_serial": -1, "continue_left": -1.0, "result_key": "", "idle": 0.0}
+	rooms[code] = room
+	connection["room"] = code
+	connection["seat"] = 0
+	_send_room(room, 0)
+
+func _join_room(connection: Dictionary, message: Dictionary) -> void:
+	if not String(connection["room"]).is_empty():
+		_error(connection, "in_room", "Вы уже в комнате.")
+		return
+	var code = String(message.get("code", "")).strip_edges().to_upper()
+	if not rooms.has(code):
+		connection["failed_joins"] += 1
+		_error(connection, "no_room", "Комната с таким кодом не найдена.")
+		if connection["failed_joins"] >= MAX_FAILED_JOINS:
+			_drop(connection)
+		return
+	var room = rooms[code]
+	if room["seats"].size() >= 2:
+		_error(connection, "full", "В комнате уже двое игроков.")
+		return
+	_take_second_seat(connection, room, message)
+
+func _take_second_seat(connection: Dictionary, room: Dictionary, message: Dictionary) -> void:
+	room["seats"].append(_new_seat(connection["id"], clean_name(message.get("name", "")), _profile_token(message)))
+	connection["room"] = room["code"]
+	connection["seat"] = 1
+	_send_room(room, 1)
+	_start_match(room)
+
+# Pairs two players without a code: join the oldest waiting quick room or open a new one.
+func _quick_match(connection: Dictionary, message: Dictionary) -> void:
+	if not String(connection["room"]).is_empty():
+		_error(connection, "in_room", "Вы уже в комнате.")
+		return
+	var preset = String(message.get("preset", "duel"))
+	if not PRESETS.has(preset):
+		preset = "duel"
+	for code in rooms:
+		var room = rooms[code]
+		if room["preset"] == preset and room["quick"] and room["game"] == null and room["seats"].size() == 1 and connections.has(room["seats"][0]["connection"]):
+			_take_second_seat(connection, room, message)
+			return
+	_create_room(connection, message, true)
+
+func _send_room(room: Dictionary, seat: int) -> void:
+	_send(room["seats"][seat]["connection"], {"t": "room", "code": room["code"], "seat": seat, "token": room["seats"][seat]["token"], "quick": room["quick"], "preset": room["preset"], "lives": int(MatchEngine.preset_config(room["preset"])["lives"])})
+
+func _start_match(room: Dictionary) -> void:
+	var game = MatchEngine.new(MatchEngine.preset_config(room["preset"]))
+	game.new_match()
+	room["game"] = game
+	room["analytics_id"] = Crypto.new().generate_random_bytes(16).hex_encode()
+	room["analytics_round"] = -1
+	room["analytics_finished"] = false
+	room["analytics_plays"] = []
+	room["turn_serial"] = -1
+	room["continue_left"] = -1.0
+	room["result_key"] = ""
+	matches_started += 1
+	for seat in range(2):
+		room["seats"][seat]["ready"] = false
+		_send_start(room, seat, false)
+	_broadcast(room, [])
+
+func _send_start(room: Dictionary, seat: int, resumed: bool) -> void:
+	_send(room["seats"][seat]["connection"], {"t": "start", "preset": room["preset"], "lives": int(room["game"].config["lives"]), "you": room["seats"][seat]["name"], "opponent": room["seats"][1 - seat]["name"], "resumed": resumed})
+
+func _resume(connection: Dictionary, message: Dictionary) -> void:
+	var code = String(message.get("code", "")).strip_edges().to_upper()
+	var token = String(message.get("token", ""))
+	if not String(connection["room"]).is_empty() or not rooms.has(code) or token.is_empty():
+		_error(connection, "no_room", "Вернуться в комнату не удалось.")
+		return
+	var room = rooms[code]
+	for seat in range(room["seats"].size()):
+		var seat_state = room["seats"][seat]
+		if seat_state["token"] != token or seat_state["left"]:
+			continue
+		var previous = int(seat_state["connection"])
+		if connections.has(previous):
+			connections[previous]["room"] = ""
+			_drop(connections[previous])
+		seat_state["connection"] = connection["id"]
+		seat_state["away"] = -1.0
+		connection["room"] = code
+		connection["seat"] = seat
+		_send_room(room, seat)
+		if room["game"] != null:
+			_send_start(room, seat, true)
+			_send_state(room, seat, [])
+			_notify_peer(room, 1 - seat, true, 0.0, false)
+			_send_state(room, 1 - seat, [])
+			if room["seats"][1 - seat]["ready"]:
+				_send(connection["id"], {"t": "waiting", "rematch": room["game"].phase == "match_over"})
+		return
+	_error(connection, "no_room", "Вернуться в комнату не удалось.")
+
+func _player_action(connection: Dictionary, message: Dictionary) -> void:
+	if not rooms.has(connection["room"]) or rooms[connection["room"]]["game"] == null:
+		_error(connection, "no_match", "Партия ещё не началась.")
+		return
+	var room = rooms[connection["room"]]
+	if room["seats"].any(func(seat_state): return seat_state["away"] >= 0.0):
+		_error(connection, "peer_away", "Соперник отключился.")
+		_send_state(room, connection["seat"], [])
+		return
+	var action = message.get("action", {})
+	var action_type = String(action.get("type", "")) if typeof(action) == TYPE_DICTIONARY else ""
+	if not ["hit", "stay", "trump"].has(action_type):
+		_error(connection, "rejected", "Неизвестное действие.")
+		return
+	var card = String(action.get("card", ""))
+	var game = room["game"]
+	if game.perform_action(connection["seat"], {"type": action_type, "card": card}):
+		if action_type == "trump":
+			room["analytics_plays"].append({"seat": connection["seat"], "card": card, "deal": game.deal_serial})
+		_broadcast(room, [{"player": connection["seat"], "type": action_type, "card": card}])
+	else:
+		_error(connection, "rejected", game.last_error)
+		_send_state(room, connection["seat"], [])
+
+func _player_continue(connection: Dictionary) -> void:
+	if not rooms.has(connection["room"]) or rooms[connection["room"]]["game"] == null:
+		return
+	var room = rooms[connection["room"]]
+	var game = room["game"]
+	if not ["round_over", "match_over"].has(game.phase):
+		return
+	room["seats"][connection["seat"]]["ready"] = true
+	var other = room["seats"][1 - connection["seat"]]
+	if other["ready"] and not other["left"]:
+		_advance(room)
+		return
+	if other["left"]:
+		_error(connection, "peer_left", "Соперник покинул игру.")
+		return
+	if game.phase == "round_over":
+		room["continue_left"] = minf(room["continue_left"], continue_seconds) if room["continue_left"] >= 0.0 else continue_seconds
+	_send(other["connection"], {"t": "waiting", "rematch": game.phase == "match_over"})
+
+func _advance(room: Dictionary) -> void:
+	var game = room["game"]
+	if game.phase == "match_over":
+		_start_match(room)
+		return
+	for seat_state in room["seats"]:
+		seat_state["ready"] = false
+	room["continue_left"] = -1.0
+	if game.continue_round():
+		_broadcast(room, [{"player": -1, "type": "deal", "card": ""}])
+
+func _leave(connection: Dictionary) -> void:
+	if rooms.has(connection["room"]):
+		var room = rooms[connection["room"]]
+		var seat = int(connection["seat"])
+		connection["room"] = ""
+		connection["seat"] = -1
+		_seat_left(room, seat)
+	_send(connection["id"], {"t": "left"})
+
+# ---------- rooms ----------
+
+func _seat_disconnected(room: Dictionary, seat: int) -> void:
+	if room["game"] == null:
+		rooms.erase(room["code"])
+		return
+	var seat_state = room["seats"][seat]
+	if seat_state["left"]:
+		return
+	seat_state["connection"] = -1
+	seat_state["away"] = reconnect_seconds
+	_notify_peer(room, 1 - seat, false, reconnect_seconds, false)
+
+func _seat_left(room: Dictionary, seat: int) -> void:
+	if room["game"] == null:
+		rooms.erase(room["code"])
+		return
+	var seat_state = room["seats"][seat]
+	seat_state["left"] = true
+	seat_state["connection"] = -1
+	seat_state["away"] = -1.0
+	var game = room["game"]
+	if game.phase != "match_over":
+		game.match_winner = 1 - seat
+		game.phase = "match_over"
+		game.last_round_result = {}
+		_record_results(room, "departure")
+	if room["seats"][1 - seat]["left"]:
+		rooms.erase(room["code"])
+		return
+	_notify_peer(room, 1 - seat, false, 0.0, true)
+	_send_state(room, 1 - seat, [])
+
+func _notify_peer(room: Dictionary, seat: int, connected: bool, seconds: float, left: bool) -> void:
+	_send(room["seats"][seat]["connection"], {"t": "peer", "connected": connected, "seconds": ceili(seconds), "left": left})
+
+func _tick_room(room: Dictionary, delta: float) -> void:
+	room["idle"] += delta
+	if room["idle"] > room_idle_seconds:
+		for seat_state in room["seats"]:
+			_send(seat_state["connection"], {"t": "error", "code": "room_closed", "message": "Комната закрыта из-за простоя."})
+			if connections.has(seat_state["connection"]):
+				connections[seat_state["connection"]]["room"] = ""
+		rooms.erase(room["code"])
+		return
+	var game = room["game"]
+	if game == null:
+		return
+	for seat in range(2):
+		var seat_state = room["seats"][seat]
+		if seat_state["away"] >= 0.0:
+			seat_state["away"] -= delta
+			if seat_state["away"] <= 0.0:
+				_seat_left(room, seat)
+				if not rooms.has(room["code"]):
+					return
+	if room["seats"].any(func(seat_state): return seat_state["away"] >= 0.0):
+		return
+	if game.phase == "turn":
+		if game.turn_serial != room["turn_serial"]:
+			room["turn_serial"] = game.turn_serial
+			room["turn_left"] = turn_seconds
+		room["turn_left"] -= delta
+		if room["turn_left"] <= 0.0:
+			var player = game.current_player
+			room["turn_left"] = turn_seconds
+			if game.perform_action(player, {"type": "timeout"}):
+				_broadcast(room, [{"player": player, "type": "timeout", "card": ""}])
+	elif game.phase == "round_over":
+		var result_key = "%d:%d" % [game.round_number, game.deal_serial]
+		if result_key != room["result_key"]:
+			room["result_key"] = result_key
+			if room["continue_left"] < 0.0:
+				room["continue_left"] = idle_continue_seconds
+		room["continue_left"] -= delta
+		if room["continue_left"] <= 0.0:
+			_advance(room)
+
+func _broadcast(room: Dictionary, events: Array) -> void:
+	_record_results(room)
+	room["rev"] += 1
+	for seat in range(2):
+		_send_state(room, seat, events)
+
+func _send_state(room: Dictionary, seat: int, events: Array) -> void:
+	var seat_events = []
+	for event in events:
+		var relative = int(event["player"])
+		if relative >= 0:
+			relative = 0 if relative == seat else 1
+		seat_events.append({"player": relative, "type": event["type"], "card": event["card"]})
+	var other = room["seats"][1 - seat]
+	_send(room["seats"][seat]["connection"], {"t": "state", "rev": room["rev"], "seconds": ceili(maxf(0.0, room["turn_left"])), "peer": other["connection"] >= 0 and not other["left"], "events": seat_events, "view": view_for(room["game"], seat, other["name"])})
+
+static func view_for(game, seat: int, opponent_name: String = "Соперник") -> Dictionary:
+	var view = game.get_view(seat)
+	var own_token = "Вы" if seat == 0 else "Бот"
+	var score = RegEx.create_from_string("(\\d+):(\\d+)")
+	var log_lines = []
+	for line in view["log"]:
+		var words = String(line).split(" ")
+		for index in range(words.size()):
+			var ending = "." if words[index].ends_with(".") else ""
+			var core = words[index].trim_suffix(".")
+			if core == "Вы" or core == "Бот":
+				words[index] = ("Вы" if core == own_token else opponent_name) + ending
+		var text = " ".join(words)
+		# The engine writes round totals in seat order; show them as "yours:theirs".
+		if seat == 1 and (text.contains("выигрывает раунд") or text.contains("при вскрытии")):
+			text = score.sub(text, "$2:$1")
+		log_lines.append(text)
+	view["log"] = log_lines
+	if seat == 0:
+		return view
+	view["players"].reverse()
+	view["timeouts"].reverse()
+	view["current_player"] = 1 - int(view["current_player"])
+	if int(view["match_winner"]) >= 0:
+		view["match_winner"] = 1 - int(view["match_winner"])
+	var result = view["result"]
+	if not result.is_empty():
+		if int(result["winner"]) >= 0:
+			result["winner"] = 1 - int(result["winner"])
+		for key in ["totals", "bets", "damage"]:
+			result[key].reverse()
+	return view
+
+func _record_results(room: Dictionary, reason: String = "normal") -> void:
+	var game = room["game"]
+	if not game.last_round_result.is_empty() and game.round_number != room["analytics_round"]:
+		room["analytics_round"] = game.round_number
+		var plays = []
+		for play in room["analytics_plays"]:
+			if play["deal"] == game.deal_serial:
+				plays.append(play)
+		print(JSON.stringify({"event": "round_result", "match_id": room["analytics_id"], "preset": room["preset"], "round": game.round_number - 1, "result": game.last_round_result, "plays": plays, "unix": Time.get_unix_time_from_system()}))
+	if game.phase == "match_over" and not room["analytics_finished"]:
+		room["analytics_finished"] = true
+		_save_profile_result(room)
+		print(JSON.stringify({"event": "match_result", "match_id": room["analytics_id"], "preset": room["preset"], "winner": game.match_winner, "reason": reason, "plays": room["analytics_plays"], "unix": Time.get_unix_time_from_system()}))
+
+
+func _profile_token(message: Dictionary) -> String:
+	var value = String(message.get("profile_token", ""))
+	return value if value.length() == 64 and value.is_valid_hex_number(false) else ""
+
+func _profile_request(connection: Dictionary, message: Dictionary) -> void:
+	if connection.get("profile_pending", false):
+		return
+	connection["profile_pending"] = true
+	var payload = {"op": "profile", "token": _profile_token(message), "create": bool(message.get("create", false)), "name": String(message.get("name", "")).left(24)}
+	if message.has("title"):
+		payload["title"] = String(message["title"]).left(64)
+	var result = await _profile_http(payload)
+	connection["profile_pending"] = false
+	_send(connection["id"], {"t": "profile", "data": result})
+
+func _profile_http(payload: Dictionary) -> Dictionary:
+	var request = HTTPRequest.new()
+	add_child(request)
+	request.timeout = 20.0
+	var error = request.request("http://127.0.0.1:8765/", ["Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify(payload))
+	if error != OK:
+		request.queue_free()
+		return {"error": "database unavailable"}
+	var response = await request.request_completed
+	request.queue_free()
+	var parsed = JSON.parse_string(response[3].get_string_from_utf8())
+	return parsed if parsed is Dictionary else {"error": "database unavailable"}
+
+func _save_profile_result(room: Dictionary) -> void:
+	var seats = []
+	for i in range(2):
+		var cards = []
+		for play in room["analytics_plays"]:
+			if play["seat"] == i:
+				cards.append(play["card"])
+		seats.append({"token": room["seats"][i].get("profile_token", ""), "cards": cards})
+	if seats[0]["token"].is_empty() and seats[1]["token"].is_empty():
+		return
+	var payload = {"op": "result", "match_id": room["analytics_id"], "mode": room["preset"], "winner": room["game"].match_winner, "seats": seats}
+	for attempt in range(3):
+		var result = await _profile_http(payload)
+		if result.get("ok", false):
+			return
+		await get_tree().create_timer(2.0).timeout
+	push_warning("Profile result not saved: " + room["analytics_id"])
