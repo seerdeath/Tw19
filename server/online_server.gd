@@ -202,6 +202,8 @@ func _on_text(connection: Dictionary, text: String) -> void:
 	if rooms.has(connection["room"]):
 		rooms[connection["room"]]["idle"] = 0.0
 	match String(message.get("t", "")):
+		"friends":
+			_friends_request(connection, message)
 		"profile":
 			_profile_request(connection, message)
 		"ping":
@@ -212,6 +214,8 @@ func _on_text(connection: Dictionary, text: String) -> void:
 			_join_room(connection, message)
 		"quick":
 			_quick_match(connection, message)
+		"ranked":
+			_ranked_match(connection, message)
 		"resume":
 			_resume(connection, message)
 		"action":
@@ -253,7 +257,7 @@ func _quick_waiting() -> int:
 func _new_seat(connection_id: int, player_name: String, profile_token: String = "") -> Dictionary:
 	return {"connection": connection_id, "profile_token": profile_token, "name": player_name, "token": crypto.generate_random_bytes(16).hex_encode(), "away": -1.0, "ready": false, "left": false}
 
-func _create_room(connection: Dictionary, message: Dictionary, quick: bool = false) -> void:
+func _create_room(connection: Dictionary, message: Dictionary, quick: bool = false, ranked: bool = false) -> void:
 	if not String(connection["room"]).is_empty():
 		_error(connection, "in_room", "Вы уже в комнате.")
 		return
@@ -264,7 +268,7 @@ func _create_room(connection: Dictionary, message: Dictionary, quick: bool = fal
 	var preset = String(message.get("preset", "duel"))
 	if not PRESETS.has(preset):
 		preset = "duel"
-	var room = {"code": code, "preset": preset, "quick": quick, "game": null, "seats": [_new_seat(connection["id"], clean_name(message.get("name", "")), _profile_token(message))], "rev": 0, "turn_left": turn_seconds, "turn_serial": -1, "continue_left": -1.0, "result_key": "", "idle": 0.0}
+	var room = {"code": code, "preset": preset, "quick": quick, "ranked": ranked, "rating": int(message.get("verified_rating", 1000)), "game": null, "seats": [_new_seat(connection["id"], clean_name(message.get("name", "")), _profile_token(message))], "rev": 0, "turn_left": turn_seconds, "turn_serial": -1, "continue_left": -1.0, "result_key": "", "idle": 0.0}
 	rooms[code] = room
 	connection["room"] = code
 	connection["seat"] = 0
@@ -282,6 +286,9 @@ func _join_room(connection: Dictionary, message: Dictionary) -> void:
 			_drop(connection)
 		return
 	var room = rooms[code]
+	if room.get("ranked", false):
+		_error(connection, "ranked_private", "Рейтинговая комната закрыта.")
+		return
 	if room["seats"].size() >= 2:
 		_error(connection, "full", "В комнате уже двое игроков.")
 		return
@@ -304,10 +311,36 @@ func _quick_match(connection: Dictionary, message: Dictionary) -> void:
 		preset = "duel"
 	for code in rooms:
 		var room = rooms[code]
-		if room["preset"] == preset and room["quick"] and room["game"] == null and room["seats"].size() == 1 and connections.has(room["seats"][0]["connection"]):
+		if not room.get("ranked", false) and room["preset"] == preset and room["quick"] and room["game"] == null and room["seats"].size() == 1 and connections.has(room["seats"][0]["connection"]):
 			_take_second_seat(connection, room, message)
 			return
 	_create_room(connection, message, true)
+
+func _ranked_match(connection: Dictionary, message: Dictionary) -> void:
+	if connection.get("ranked_pending", false) or not String(connection["room"]).is_empty():
+		return
+	connection["ranked_pending"] = true
+	var token = _profile_token(message)
+	var result = await _profile_http({"op": "profile", "token": token})
+	connection["ranked_pending"] = false
+	if not connections.has(connection["id"]) or not String(connection["room"]).is_empty():
+		return
+	if result.has("error") or not result.has("id"):
+		_error(connection, "ranked_auth", "Ranked requires a synced profile.")
+		return
+	var rating = int(result.get("stats", {}).get("rating", 1000))
+	for code in rooms:
+		for seat in rooms[code]["seats"]:
+			if seat.get("profile_token", "") == token and not seat.get("left", false):
+				_error(connection, "ranked_busy", "Profile already in a room.")
+				return
+	var verified = {"preset": "duel", "profile_token": token, "name": result.get("name", "Player"), "verified_ranked": true, "verified_rating": rating}
+	for code in rooms:
+		var room = rooms[code]
+		if room.get("ranked", false) and room["game"] == null and room["seats"].size() == 1 and connections.has(room["seats"][0]["connection"]) and absi(int(room["rating"]) - rating) <= 200:
+			_take_second_seat(connection, room, verified)
+			return
+	_create_room(connection, verified, true, true)
 
 func _send_room(room: Dictionary, seat: int) -> void:
 	_send(room["seats"][seat]["connection"], {"t": "room", "code": room["code"], "seat": seat, "token": room["seats"][seat]["token"], "quick": room["quick"], "preset": room["preset"], "lives": int(MatchEngine.preset_config(room["preset"])["lives"])})
@@ -391,6 +424,9 @@ func _player_continue(connection: Dictionary) -> void:
 		return
 	var room = rooms[connection["room"]]
 	var game = room["game"]
+	if game.phase == "match_over" and room.get("ranked", false):
+		_error(connection, "ranked_finished", "Ranked match finished. Start a new search.")
+		return
 	if not ["round_over", "match_over"].has(game.phase):
 		return
 	room["seats"][connection["seat"]]["ready"] = true
@@ -408,6 +444,8 @@ func _player_continue(connection: Dictionary) -> void:
 func _advance(room: Dictionary) -> void:
 	var game = room["game"]
 	if game.phase == "match_over":
+		if room.get("ranked", false):
+			return
 		_start_match(room)
 		return
 	for seat_state in room["seats"]:
@@ -605,10 +643,18 @@ func _save_profile_result(room: Dictionary) -> void:
 		seats.append({"token": room["seats"][i].get("profile_token", ""), "cards": cards})
 	if seats[0]["token"].is_empty() and seats[1]["token"].is_empty():
 		return
-	var payload = {"op": "result", "match_id": room["analytics_id"], "mode": room["preset"], "winner": room["game"].match_winner, "seats": seats}
+	var payload = {"op": "result", "ranked": room.get("ranked", false), "match_id": room["analytics_id"], "mode": room["preset"], "winner": room["game"].match_winner, "seats": seats}
 	for attempt in range(3):
 		var result = await _profile_http(payload)
 		if result.get("ok", false):
 			return
 		await get_tree().create_timer(2.0).timeout
 	push_warning("Profile result not saved: " + room["analytics_id"])
+
+func _friends_request(connection: Dictionary, message: Dictionary) -> void:
+	if connection.get("friends_pending", false):
+		return
+	connection["friends_pending"] = true
+	var result = await _profile_http({"op": "friends", "token": _profile_token(message), "action": String(message.get("action", "list")), "target": String(message.get("target", "")).left(36)})
+	connection["friends_pending"] = false
+	_send(connection["id"], {"t": "friends", "data": result})
