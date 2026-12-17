@@ -1,0 +1,6 @@
+services:
+  - type: web
+    name: twenty-one-server
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz

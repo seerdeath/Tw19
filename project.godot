@@ -1,0 +1,7 @@
+; Minimal Godot project for the Twenty-One room server. It contains scripts only.
+config_version=5
+
+[application]
+
+config/name="Twenty-One Server"
+config/features=PackedStringArray("4.8")
