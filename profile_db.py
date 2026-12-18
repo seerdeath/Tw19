@@ -27,6 +27,12 @@ def active_ban(cur, target):
     r=cur.fetchone()
     return dict(reason=r[0], expires_at=r[1].isoformat() if r[1] else None) if r else None
 
+def admin_integer(value):
+    # Godot JSON round-trip represents integral numbers as floats.
+    if type(value) not in (int, float) or not 0 <= value <= 1000000 or int(value) != value:
+        raise ValueError('invalid value')
+    return int(value)
+
 def handle(data):
     with closing(psycopg2.connect(os.environ['DATABASE_URL'],sslmode='require',connect_timeout=8)) as conn, conn:
         with conn.cursor() as cur:
@@ -60,17 +66,17 @@ def handle(data):
                     if not cur.fetchone(): raise ValueError('player not found')
                     cur.execute('UPDATE player_bans SET revoked_at=now(), revoke_reason=%s WHERE player_id=%s AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>now())',(reason,target))
                     if action=='ban':
-                        hours=data.get('hours')
+                        hours=admin_integer(data.get('hours'))
                         if type(hours) is not int or hours not in (0,1,24,168,720): raise ValueError('invalid duration')
                         cur.execute("INSERT INTO player_bans(player_id,reason,expires_at) VALUES (%s,%s,CASE WHEN %s=0 THEN NULL ELSE now()+%s*interval '1 hour' END)",(target,reason,hours,hours))
                     detail={'reason':reason,'hours':data.get('hours')}
                 elif action=='economy':
-                    field=data.get('field'); amount=data.get('value'); mode=data.get('mode','set')
+                    field=data.get('field'); amount=admin_integer(data.get('value')); mode=data.get('mode','set')
                     if field not in ('tokens','rating') or mode not in ('set','add','subtract') or type(amount) is not int or not 0<=amount<=1000000: raise ValueError('invalid value')
                     cur.execute('SELECT stats FROM players WHERE id=%s FOR UPDATE',(target,)); row=cur.fetchone()
                     if not row: raise ValueError('player not found')
                     stats=row[0]; old=stats.get(field,1000 if field=='rating' else 0); 
-                    if 'expected' in data and (type(data['expected']) is not int or data['expected']!=old): raise ValueError('value changed; refresh player')
+                    if 'expected' in data and (admin_integer(data['expected'])!=old): raise ValueError('value changed; refresh player')
                     value=amount if mode=='set' else old+amount if mode=='add' else old-amount
                     if not 0<=value<=1000000: raise ValueError('result out of range')
                     stats[field]=value
