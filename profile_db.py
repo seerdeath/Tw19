@@ -1,4 +1,4 @@
-import os,json,re,hashlib,uuid
+import os,json,re,hashlib,uuid,hmac
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import psycopg2
 from psycopg2.extras import Json as Jsonb
@@ -26,6 +26,47 @@ def handle(data):
     with closing(psycopg2.connect(os.environ['DATABASE_URL'],sslmode='require',connect_timeout=8)) as conn, conn:
         with conn.cursor() as cur:
             op=data['op']
+            if op=='admin':
+                secret=os.environ.get('ADMIN_API_KEY','')
+                if len(secret)<32 or not hmac.compare_digest(secret,str(data.get('key',''))): raise ValueError('unauthorized')
+                action=data.get('action')
+                if action=='overview':
+                    cur.execute("SELECT count(*) FROM players"); total=cur.fetchone()[0]
+                    cur.execute("SELECT count(*) FROM support_tickets WHERE status='new'"); tickets=cur.fetchone()[0]
+                    return {'players':total,'new_tickets':tickets}
+                if action=='players':
+                    q=str(data.get('query',''))[:80]
+                    cur.execute("SELECT id,name,stats FROM players WHERE name ILIKE %s OR id::text=%s ORDER BY name,id LIMIT 100",('%'+q+'%',q))
+                    return {'rows':[dict(id=str(i),name=n,rating=s.get('rating',1000),tokens=s.get('tokens',0)) for i,n,s in cur.fetchall()]}
+                if action=='tickets':
+                    cur.execute("SELECT id,kind,reason,body,status,created_at FROM support_tickets ORDER BY created_at DESC LIMIT 100")
+                    return {'rows':[dict(id=str(i),kind=k,reason=r,body=b,status=s,created=str(t)) for i,k,r,b,s,t in cur.fetchall()]}
+                if action=='audit':
+                    cur.execute("SELECT action,target,detail,created_at FROM admin_audit ORDER BY created_at DESC LIMIT 100")
+                    return {'rows':[dict(action=x,target=y,detail=z,created=str(t)) for x,y,z,t in cur.fetchall()]}
+                target=str(uuid.UUID(str(data.get('target',''))))
+                reason=str(data.get('reason','')).strip()[:300]
+                if not reason: raise ValueError('reason required')
+                if action=='economy':
+                    field=data.get('field'); value=data.get('value')
+                    if field not in ('tokens','rating') or type(value) is not int or not 0<=value<=1000000: raise ValueError('invalid value')
+                    cur.execute('SELECT stats FROM players WHERE id=%s FOR UPDATE',(target,)); row=cur.fetchone()
+                    if not row: raise ValueError('player not found')
+                    stats=row[0]; old=stats.get(field,1000 if field=='rating' else 0); stats[field]=value
+                    if field=='rating':
+                        stats['peak_rating']=max(value,stats.get('peak_rating',old)); stats['rating_history']=(stats.get('rating_history',[])+[value])[-51:]
+                    cur.execute('UPDATE players SET stats=%s WHERE id=%s',(Jsonb(stats),target))
+                    detail={'field':field,'old':old,'new':value,'reason':reason}
+                elif action=='ticket_close':
+                    cur.execute("UPDATE support_tickets SET status='closed' WHERE id=%s RETURNING id",(target,))
+                    if not cur.fetchone(): raise ValueError('ticket not found')
+                    detail={'reason':reason}
+                else: raise ValueError('unknown admin action')
+                cur.execute('INSERT INTO admin_audit(action,target,detail) VALUES (%s,%s,%s)',(action,target,Jsonb(detail)))
+                return {'ok':True}
+            if op=='health':
+                cur.execute('SELECT 1')
+                return {'ok':cur.fetchone()[0]==1}
             if op=='profile':
                 k=key(data['token']); name=str(data.get('name','')).strip()[:24]
                 if data.get('create'):
