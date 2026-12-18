@@ -51,7 +51,7 @@ def handle(data):
                     return {'rows':[dict(id=str(i),kind=k,reason=r,body=b,status=s,created=str(t)) for i,k,r,b,s,t in cur.fetchall()]}
                 if action=='audit':
                     cur.execute("SELECT action,target,detail,created_at FROM admin_audit ORDER BY created_at DESC LIMIT 100")
-                    return {'rows':[dict(action=x,target=y,detail=z,created=str(t)) for x,y,z,t in cur.fetchall()]}
+                    return {'rows':[dict(action=x,target=str(y),detail=z,created=str(t)) for x,y,z,t in cur.fetchall()]}
                 target=str(uuid.UUID(str(data.get('target',''))))
                 reason=str(data.get('reason','')).strip()[:300]
                 if not reason: raise ValueError('reason required')
@@ -65,15 +65,26 @@ def handle(data):
                         cur.execute("INSERT INTO player_bans(player_id,reason,expires_at) VALUES (%s,%s,CASE WHEN %s=0 THEN NULL ELSE now()+%s*interval '1 hour' END)",(target,reason,hours,hours))
                     detail={'reason':reason,'hours':data.get('hours')}
                 elif action=='economy':
-                    field=data.get('field'); value=data.get('value')
-                    if field not in ('tokens','rating') or type(value) is not int or not 0<=value<=1000000: raise ValueError('invalid value')
+                    field=data.get('field'); amount=data.get('value'); mode=data.get('mode','set')
+                    if field not in ('tokens','rating') or mode not in ('set','add','subtract') or type(amount) is not int or not 0<=amount<=1000000: raise ValueError('invalid value')
                     cur.execute('SELECT stats FROM players WHERE id=%s FOR UPDATE',(target,)); row=cur.fetchone()
                     if not row: raise ValueError('player not found')
-                    stats=row[0]; old=stats.get(field,1000 if field=='rating' else 0); stats[field]=value
+                    stats=row[0]; old=stats.get(field,1000 if field=='rating' else 0); 
+                    if 'expected' in data and (type(data['expected']) is not int or data['expected']!=old): raise ValueError('value changed; refresh player')
+                    value=amount if mode=='set' else old+amount if mode=='add' else old-amount
+                    if not 0<=value<=1000000: raise ValueError('result out of range')
+                    stats[field]=value
                     if field=='rating':
                         stats['peak_rating']=max(value,stats.get('peak_rating',old)); stats['rating_history']=(stats.get('rating_history',[])+[value])[-51:]
                     cur.execute('UPDATE players SET stats=%s WHERE id=%s',(Jsonb(stats),target))
-                    detail={'field':field,'old':old,'new':value,'reason':reason}
+                    detail={'field':field,'old':old,'new':value,'reason':reason,'mode':mode,'amount':amount}
+                elif action=='rename':
+                    name=data.get('name')
+                    if not isinstance(name,str) or not 1<=len(name.strip())<=24 or any(ord(c)<32 for c in name): raise ValueError('invalid name')
+                    cur.execute('SELECT name FROM players WHERE id=%s FOR UPDATE',(target,)); row=cur.fetchone()
+                    if not row: raise ValueError('player not found')
+                    cur.execute('UPDATE players SET name=%s WHERE id=%s',(name.strip(),target))
+                    detail={'old':row[0],'new':name.strip(),'reason':reason}
                 elif action=='ticket_close':
                     cur.execute("UPDATE support_tickets SET status='closed' WHERE id=%s RETURNING id",(target,))
                     if not cur.fetchone(): raise ValueError('ticket not found')
