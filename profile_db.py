@@ -4,6 +4,7 @@ import psycopg2
 from psycopg2.extras import Json as Jsonb
 from contextlib import closing
 from pathlib import Path
+SKIN_PRICES={'faceless':500,'survivor':1200,'ghost':2500,'executioner':5000}
 MODES=['duel','classic','hardcore','madness','pure']
 CARDS=set(re.findall(r'"id": "([a-z0-9_]+)"',(Path(__file__).resolve().parent / 'scripts/card_catalog.gd').read_text()))
 def key(token):
@@ -20,7 +21,7 @@ def achievements(s,c):
 def profile(cur,k):
     cur.execute('SELECT id,name,title,stats,cards FROM players WHERE secret_hash=%s',(k,)); r=cur.fetchone()
     if not r: raise ValueError('profile not found')
-    return dict(id=str(r[0]),name=r[1],title=r[2],stats=r[3],cards=r[4],achievements=achievements(r[3],r[4]))
+    return dict(id=str(r[0]),name=r[1],title=r[2],stats=r[3],cards=r[4],achievements=achievements(r[3],r[4]),tokens=r[3].get("tokens",0),owned_skins=r[3].get("owned_skins",["original"]),active_skin=r[3].get("active_skin","original"))
 def handle(data):
     with closing(psycopg2.connect(os.environ['DATABASE_URL'],sslmode='require',connect_timeout=8)) as conn, conn:
         with conn.cursor() as cur:
@@ -62,6 +63,11 @@ def handle(data):
                 seats=data['seats']; keys=[key(x['token']) if x.get('token') else None for x in seats]
                 if keys[0] and keys[0]==keys[1]: return {'ok':True}
                 ranked = data.get('ranked') is True and all(keys) and mode == 'duel'
+                eligible = data.get('public_match') is True and all(keys)
+                if eligible:
+                    for k in sorted(keys):
+                        cur.execute('SELECT 1 FROM players WHERE secret_hash=%s FOR UPDATE',(k,))
+                        if not cur.fetchone(): eligible=False
                 ratings = {}
                 if ranked:
                     for k in sorted(keys):
@@ -83,6 +89,10 @@ def handle(data):
                         score=0.5 if winner==-1 else float(winner==i)
                         s['rating']=max(0,ratings[k]+round(32*(score-expected)))
                         s['ranked_matches']=s.get('ranked_matches',0)+1
+                    if eligible:
+                        reward = (50 if ranked else 30) if winner==i else 15 if winner==-1 else 10
+                        s['tokens']=int(s.get('tokens',0))+reward
+                        s['tokens_earned']=int(s.get('tokens_earned',0))+reward
                     s['matches']=s.get('matches',0)+1
                     field='wins' if winner==i else 'draws' if winner==-1 else 'losses'; s[field]=s.get(field,0)+1
                     s['streak']=s.get('streak',0)+1 if winner==i else 0
