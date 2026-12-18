@@ -282,8 +282,17 @@ func _on_text(connection: Dictionary, text: String) -> void:
 		if policy["maintenance"]:
 			_error(connection, "maintenance", "Техническое обслуживание. / Maintenance.")
 			return
-	if command in ["create", "join", "quick", "ranked"] and not _profile_token(message).is_empty():
-		_social_register(connection, message)
+	if command in ["create", "join", "quick", "ranked", "invite", "invite_reply"]:
+		if connection.get("access_pending", false):
+			return
+		connection["access_pending"] = true
+		var access_token = _profile_token(message) if command in ["create", "join", "quick", "ranked"] else String(connection.get("social_token", ""))
+		var allowed = await _online_access(connection, access_token)
+		connection["access_pending"] = false
+		if not allowed or not connections.has(connection["id"]):
+			return
+		if command in ["create", "join", "quick", "ranked"]:
+			_social_register(connection, message)
 	match command:
 		"support":
 			_support_request(connection, message)
@@ -319,6 +328,21 @@ func _on_text(connection: Dictionary, text: String) -> void:
 			_leave(connection)
 		_:
 			_error(connection, "bad_message", "Неизвестная команда.")
+
+func _online_access(connection: Dictionary, token: String) -> bool:
+	if token.is_empty():
+		_error(connection, "account_required", "Для онлайн-игры нужен профиль. / Online account required.")
+		return false
+	var result = await _profile_http({"op": "online_access", "token": token})
+	if result.has("error") or not result.get("ok", false):
+		_error(connection, "access_unavailable", "Не удалось проверить аккаунт. / Account check failed.")
+		return false
+	var ban = result.get("ban")
+	if ban is Dictionary:
+		var until = String(ban.get("expires_at")) if ban.get("expires_at") != null else "бессрочно / permanent"
+		_error(connection, "banned", "Блокировка / Ban: %s | %s" % [ban.get("reason", ""), until])
+		return false
+	return true
 
 func _error(connection: Dictionary, code: String, text: String) -> void:
 	_send(connection["id"], {"t": "error", "code": code, "message": text})
@@ -472,6 +496,10 @@ func _resume(connection: Dictionary, message: Dictionary) -> void:
 		var seat_state = room["seats"][seat]
 		if seat_state["token"] != token or seat_state["left"]:
 			continue
+		if not await _online_access(connection, String(seat_state.get("profile_token", ""))):
+			return
+		if not connections.has(connection["id"]) or not rooms.has(code) or not String(connection["room"]).is_empty():
+			return
 		var previous = int(seat_state["connection"])
 		if connections.has(previous):
 			connections[previous]["room"] = ""
@@ -856,6 +884,11 @@ func _social_reply(connection: Dictionary, message: Dictionary) -> void:
 		return
 	if Time.get_ticks_msec() >= int(invite["expires"]) or not String(peer["room"]).is_empty() or not String(connection["room"]).is_empty():
 		_error(connection, "invite_expired", "Invitation expired.")
+		return
+	if not await _online_access(peer, String(peer.get("social_token", ""))):
+		_error(connection, "invite_unavailable", "Invitation unavailable.")
+		return
+	if not connections.has(peer["id"]) or not connections.has(connection["id"]) or not String(peer["room"]).is_empty() or not String(connection["room"]).is_empty():
 		return
 	_create_room(peer, {"preset": invite["preset"], "name": peer.get("social_name", "Player"), "profile_token": peer.get("social_token", "")})
 	if not rooms.has(peer["room"]):
