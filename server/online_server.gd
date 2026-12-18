@@ -292,6 +292,7 @@ func _join_room(connection: Dictionary, message: Dictionary) -> void:
 	if room["seats"].size() >= 2:
 		_error(connection, "full", "В комнате уже двое игроков.")
 		return
+	room["quick"] = false
 	_take_second_seat(connection, room, message)
 
 func _take_second_seat(connection: Dictionary, room: Dictionary, message: Dictionary) -> void:
@@ -643,7 +644,7 @@ func _save_profile_result(room: Dictionary) -> void:
 		seats.append({"token": room["seats"][i].get("profile_token", ""), "cards": cards})
 	if seats[0]["token"].is_empty() and seats[1]["token"].is_empty():
 		return
-	var payload = {"op": "result", "ranked": room.get("ranked", false), "match_id": room["analytics_id"], "mode": room["preset"], "winner": room["game"].match_winner, "seats": seats}
+	var payload = {"op": "result", "public_match": room.get("quick", false), "ranked": room.get("ranked", false), "match_id": room["analytics_id"], "mode": room["preset"], "winner": room["game"].match_winner, "seats": seats}
 	for attempt in range(3):
 		var result = await _profile_http(payload)
 		if result.get("ok", false):
