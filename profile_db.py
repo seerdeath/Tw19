@@ -37,6 +37,35 @@ def handle(data):
                     if title and title not in p['achievements']: raise ValueError('title locked')
                     cur.execute('UPDATE players SET title=%s WHERE secret_hash=%s',(title,k))
                 return profile(cur,k)
+            if op=='support':
+                k=key(data['token']); me=profile(cur,k)['id']
+                kind=data.get('kind'); reason=str(data.get('reason',''))
+                body=str(data.get('body','')).strip()[:1000]
+                mid=None; target=None; metadata={}
+                if kind=='report':
+                    if reason not in ['cheats','nickname','exploit','conduct','other']: raise ValueError('invalid reason')
+                    mid=str(uuid.UUID(str(data.get('match_id',''))))
+                    cur.execute('SELECT p.id FROM recorded_matches r JOIN players p ON p.secret_hash=r.secret_hash WHERE r.match_id=%s AND r.secret_hash<>%s AND EXISTS (SELECT 1 FROM recorded_matches WHERE match_id=%s AND secret_hash=%s)',(mid,k,mid,k))
+                    rows=cur.fetchall()
+                    if len(rows)!=1: raise ValueError('match not recorded or opponent has no account')
+                    target=str(rows[0][0])
+                elif kind=='bug':
+                    if not body: raise ValueError('description required')
+                    metadata={x:str(data.get(x,''))[:120] for x in ['version','os','os_version','device']}
+                else: raise ValueError('invalid support type')
+                if reason=='other' and not body: raise ValueError('description required')
+                cur.execute('SELECT id FROM players WHERE id=%s FOR UPDATE',(me,))
+                cur.execute("SELECT count(*) FROM support_tickets WHERE reporter=%s AND created_at>now()-interval '1 hour'",(me,))
+                if cur.fetchone()[0]>=5: raise ValueError('support rate limit')
+                cur.execute('INSERT INTO support_tickets(reporter,kind,reason,body,match_id,target,metadata) VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id',(me,kind,reason,body,mid,target,Jsonb(metadata)))
+                row=cur.fetchone()
+                if not row: raise ValueError('report already submitted')
+                return {'ok':True,'ticket':str(row[0])}
+            if op=='leaderboard':
+                me=profile(cur,key(data['token']))['id']
+                cur.execute("""WITH ranked AS (SELECT id,name,title,COALESCE((stats->>'rating')::int,1000) AS rating, row_number() OVER (ORDER BY COALESCE((stats->>'rating')::int,1000) DESC,id) AS place FROM players WHERE COALESCE((stats->>'ranked_matches')::int,0)>0) SELECT id,name,title,rating,place FROM ranked WHERE place<=100 OR id=%s ORDER BY place""",(me,))
+                rows=[dict(id=str(r[0]),name=r[1],title=r[2],rating=r[3],place=r[4]) for r in cur.fetchall()]
+                return {'leaders':[r for r in rows if r['place']<=100], 'own_place':next((r['place'] for r in rows if r['id']==me),0)}
             if op=='friends':
                 me=profile(cur,key(data['token']))['id']
                 action=data.get('action','list')
@@ -88,6 +117,9 @@ def handle(data):
                         expected=1/(1+10**((ratings[keys[1-i]]-ratings[k])/400))
                         score=0.5 if winner==-1 else float(winner==i)
                         s['rating']=max(0,ratings[k]+round(32*(score-expected)))
+                        history=s.get('rating_history',[]) or [ratings[k]]
+                        s['rating_history']=(history+[s['rating']])[-51:]
+                        s['peak_rating']=max(int(s.get('peak_rating',ratings[k])),ratings[k],s['rating'])
                         s['ranked_matches']=s.get('ranked_matches',0)+1
                     if eligible:
                         reward = (50 if ranked else 30) if winner==i else 15 if winner==-1 else 10
