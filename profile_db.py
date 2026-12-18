@@ -22,10 +22,18 @@ def profile(cur,k):
     cur.execute('SELECT id,name,title,stats,cards FROM players WHERE secret_hash=%s',(k,)); r=cur.fetchone()
     if not r: raise ValueError('profile not found')
     return dict(id=str(r[0]),name=r[1],title=r[2],stats=r[3],cards=r[4],achievements=achievements(r[3],r[4]),tokens=r[3].get("tokens",0),owned_skins=r[3].get("owned_skins",["original"]),active_skin=r[3].get("active_skin","original"))
+def active_ban(cur, target):
+    cur.execute("SELECT reason, expires_at FROM player_bans WHERE player_id=%s AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>now()) ORDER BY created_at DESC LIMIT 1",(target,))
+    r=cur.fetchone()
+    return dict(reason=r[0], expires_at=r[1].isoformat() if r[1] else None) if r else None
+
 def handle(data):
     with closing(psycopg2.connect(os.environ['DATABASE_URL'],sslmode='require',connect_timeout=8)) as conn, conn:
         with conn.cursor() as cur:
             op=data['op']
+            if op=='online_access':
+                p=profile(cur,key(data['token']))
+                return {'ok':True,'ban':active_ban(cur,p['id'])}
             if op=='admin':
                 secret=os.environ.get('ADMIN_API_KEY','')
                 if len(secret)<32 or not hmac.compare_digest(secret,str(data.get('key',''))): raise ValueError('unauthorized')
@@ -37,7 +45,7 @@ def handle(data):
                 if action=='players':
                     q=str(data.get('query',''))[:80]
                     cur.execute("SELECT id,name,stats FROM players WHERE name ILIKE %s OR id::text=%s ORDER BY name,id LIMIT 100",('%'+q+'%',q))
-                    return {'rows':[dict(id=str(i),name=n,rating=s.get('rating',1000),tokens=s.get('tokens',0)) for i,n,s in cur.fetchall()]}
+                    return {'rows':[dict(id=str(i),name=n,rating=s.get('rating',1000),tokens=s.get('tokens',0),ban=active_ban(cur,str(i))) for i,n,s in cur.fetchall()]}
                 if action=='tickets':
                     cur.execute("SELECT id,kind,reason,body,status,created_at FROM support_tickets ORDER BY created_at DESC LIMIT 100")
                     return {'rows':[dict(id=str(i),kind=k,reason=r,body=b,status=s,created=str(t)) for i,k,r,b,s,t in cur.fetchall()]}
@@ -47,7 +55,16 @@ def handle(data):
                 target=str(uuid.UUID(str(data.get('target',''))))
                 reason=str(data.get('reason','')).strip()[:300]
                 if not reason: raise ValueError('reason required')
-                if action=='economy':
+                if action in ('ban','unban'):
+                    cur.execute('SELECT id FROM players WHERE id=%s FOR UPDATE',(target,))
+                    if not cur.fetchone(): raise ValueError('player not found')
+                    cur.execute('UPDATE player_bans SET revoked_at=now(), revoke_reason=%s WHERE player_id=%s AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>now())',(reason,target))
+                    if action=='ban':
+                        hours=data.get('hours')
+                        if type(hours) is not int or hours not in (0,1,24,168,720): raise ValueError('invalid duration')
+                        cur.execute("INSERT INTO player_bans(player_id,reason,expires_at) VALUES (%s,%s,CASE WHEN %s=0 THEN NULL ELSE now()+%s*interval '1 hour' END)",(target,reason,hours,hours))
+                    detail={'reason':reason,'hours':data.get('hours')}
+                elif action=='economy':
                     field=data.get('field'); value=data.get('value')
                     if field not in ('tokens','rating') or type(value) is not int or not 0<=value<=1000000: raise ValueError('invalid value')
                     cur.execute('SELECT stats FROM players WHERE id=%s FOR UPDATE',(target,)); row=cur.fetchone()
