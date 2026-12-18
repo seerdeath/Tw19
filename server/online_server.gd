@@ -28,7 +28,28 @@ var connections = {}
 var rooms = {}
 var next_connection_id = 1
 var matches_started = 0
+var diagnostics_db = "unknown"
+var diagnostics_elapsed = 30.0
+var diagnostics_pending = false
 var social_invites = {}
+const MAX_BUFFER_BYTES = 65536
+const REQUEST_BURST = 40.0
+const REQUEST_RATE = 12.0
+
+func _security_event(connection: Dictionary, reason: String) -> void:
+	var now = Time.get_ticks_msec()
+	if now - int(connection.get("security_last", -10000)) < 1000:
+		return
+	connection["security_last"] = now
+	print(JSON.stringify({"event": "anticheat", "reason": reason, "connection": connection["id"], "player_id": connection.get("social_id", ""), "room": connection.get("room", ""), "unix": Time.get_unix_time_from_system()}))
+
+func _allow_request(connection: Dictionary) -> bool:
+	var now = Time.get_ticks_msec()
+	var elapsed = maxf(0.0, (now - int(connection.get("rate_at", now))) / 1000.0)
+	var budget = minf(REQUEST_BURST, float(connection.get("rate_budget", REQUEST_BURST)) + elapsed * REQUEST_RATE)
+	connection["rate_at"] = now
+	connection["rate_budget"] = maxf(0.0, budget - 1.0)
+	return budget >= 1.0
 
 func _version_policy() -> Dictionary:
 	var minimum = OS.get_environment("MIN_CLIENT_PROTOCOL")
@@ -46,6 +67,10 @@ func stop() -> void:
 	tcp.stop()
 
 func _process(delta: float) -> void:
+	diagnostics_elapsed += delta
+	if diagnostics_elapsed >= 30.0 and not diagnostics_pending:
+		diagnostics_elapsed = 0.0
+		_check_database_health()
 	for id in social_invites.keys():
 		var invitation = social_invites[id]
 		if Time.get_ticks_msec() >= int(invitation["expires"]) or not connections.has(invitation["from"]) or not connections.has(invitation["to"]):
@@ -75,6 +100,10 @@ func _poll_connection(connection: Dictionary, delta: float) -> void:
 		return
 	var available = stream.get_available_bytes()
 	if available > 0:
+		if available + connection["buffer"].size() > MAX_BUFFER_BYTES:
+			_security_event(connection, "buffer_limit")
+			_drop(connection)
+			return
 		var chunk = stream.get_partial_data(available)
 		if chunk[0] != OK:
 			_drop(connection)
@@ -114,11 +143,33 @@ func _try_handshake(connection: Dictionary) -> void:
 		_read_frames(connection)
 		return
 	var path = request[1] if request.size() > 1 else "/"
+	if path == "/admin-api" and request[0] == "POST":
+		var admin_key = OS.get_environment("ADMIN_API_KEY")
+		if admin_key.length() < 32 or String(headers.get("authorization", "")) != "Bearer " + admin_key:
+			stream.put_data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_ascii_buffer())
+			_drop(connection)
+			return
+		var payload = JSON.parse_string(Marshalls.base64_to_utf8(String(headers.get("x-admin-payload", ""))))
+		if not payload is Dictionary:
+			_drop(connection)
+			return
+		payload["op"] = "admin"
+		payload["key"] = admin_key
+		connection["age"] = -30.0
+		connection["buffer"] = PackedByteArray()
+		var result = await _profile_http(payload)
+		if not connections.has(connection["id"]):
+			return
+		var output = JSON.stringify(result)
+		stream.put_data(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % output.to_utf8_buffer().size()).to_utf8_buffer() + output.to_utf8_buffer())
+		_drop(connection)
+		return
 	var known = path == "/" or path.begins_with("/healthz")
 	var body = JSON.stringify({"ok": true, "service": "twenty-one", "rooms": rooms.size(), "connections": connections.size() - 1, "matches": matches_started, "quick_waiting": _quick_waiting()}) if known else "not found"
 	if known:
 		var health = JSON.parse_string(body)
 		health.merge(_version_policy(), true)
+		health["database"] = diagnostics_db
 		body = JSON.stringify(health)
 	var status_line = "200 OK" if known else "404 Not Found"
 	var response = "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % [status_line, "application/json" if known else "text/plain", body.to_utf8_buffer().size()]
@@ -153,6 +204,10 @@ func _read_frames(connection: Dictionary) -> void:
 			_drop(connection)
 			return
 		if buffer.size() < offset + 4 + length:
+			return
+		if not _allow_request(connection):
+			_security_event(connection, "rate_limit")
+			_drop(connection)
 			return
 		var payload = buffer.slice(offset + 4, offset + 4 + length)
 		for index in range(length):
@@ -215,7 +270,10 @@ func _on_text(connection: Dictionary, text: String) -> void:
 		return
 	if rooms.has(connection["room"]):
 		rooms[connection["room"]]["idle"] = 0.0
-	var command = String(message.get("t", ""))
+	if not message.get("t", null) is String:
+		_security_event(connection, "invalid_command_type")
+		return
+	var command = String(message["t"])
 	if command in ["create", "join", "quick", "ranked", "profile", "friends", "leaderboard", "social", "invite", "invite_reply"]:
 		var policy = _version_policy()
 		if int(message.get("protocol", 0)) < int(policy["min_protocol"]):
@@ -347,6 +405,8 @@ func _quick_match(connection: Dictionary, message: Dictionary) -> void:
 		preset = "duel"
 	for code in rooms:
 		var room = rooms[code]
+		if not _profile_token(message).is_empty() and room["seats"][0].get("profile_token", "") == _profile_token(message):
+			continue
 		if not room.get("ranked", false) and room["preset"] == preset and room["quick"] and room["game"] == null and room["seats"].size() == 1 and connections.has(room["seats"][0]["connection"]):
 			_take_second_seat(connection, room, message)
 			return
@@ -383,7 +443,7 @@ func _send_room(room: Dictionary, seat: int) -> void:
 
 func _start_match(room: Dictionary) -> void:
 	var game = MatchEngine.new(MatchEngine.preset_config(room["preset"]))
-	game.new_match()
+	game.new_match(int(crypto.generate_random_bytes(8).hex_encode().substr(0, 15).hex_to_int()))
 	room["game"] = game
 	room["analytics_id"] = Crypto.new().generate_random_bytes(16).hex_encode()
 	room["analytics_round"] = -1
@@ -440,10 +500,22 @@ func _player_action(connection: Dictionary, message: Dictionary) -> void:
 		_error(connection, "peer_away", "Соперник отключился.")
 		_send_state(room, connection["seat"], [])
 		return
+	var seat = int(connection["seat"])
+	if seat < 0 or seat >= room["seats"].size() or room["seats"][seat]["connection"] != connection["id"]:
+		_security_event(connection, "seat_mismatch")
+		return
+	if message.has("rev") and (not (message["rev"] is float or message["rev"] is int) or message["rev"] != room["rev"]):
+		_security_event(connection, "stale_action")
+		_error(connection, "rejected", "Состояние матча изменилось.")
+		_send_state(room, seat, [])
+		return
 	var action = message.get("action", {})
 	var action_type = String(action.get("type", "")) if typeof(action) == TYPE_DICTIONARY else ""
 	if not ["hit", "stay", "trump"].has(action_type):
 		_error(connection, "rejected", "Неизвестное действие.")
+		return
+	if not action.get("card", "") is String:
+		_security_event(connection, "invalid_card_type")
 		return
 	var card = String(action.get("card", ""))
 	var game = room["game"]
@@ -452,6 +524,7 @@ func _player_action(connection: Dictionary, message: Dictionary) -> void:
 			room["analytics_plays"].append({"seat": connection["seat"], "card": card, "deal": game.deal_serial})
 		_broadcast(room, [{"player": connection["seat"], "type": action_type, "card": card}])
 	else:
+		_security_event(connection, "engine_rejected")
 		_error(connection, "rejected", game.last_error)
 		_send_state(room, connection["seat"], [])
 
@@ -832,3 +905,13 @@ func _support_request(connection: Dictionary, message: Dictionary) -> void:
 	var result = await _profile_http(payload)
 	connection["support_pending"] = false
 	_send(connection["id"], {"t": "support", "data": result})
+
+
+func _check_database_health() -> void:
+	diagnostics_pending = true
+	var result = await _profile_http({"op": "health"})
+	var next_status = "online" if result.get("ok", false) == true else "unavailable"
+	if next_status != diagnostics_db:
+		print(JSON.stringify({"event": "database_health", "status": next_status}))
+	diagnostics_db = next_status
+	diagnostics_pending = false
