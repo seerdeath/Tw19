@@ -770,8 +770,19 @@ func _profile_http(payload: Dictionary) -> Dictionary:
 		return {"error": "database unavailable"}
 	var response = await request.request_completed
 	request.queue_free()
-	var parsed = JSON.parse_string(response[3].get_string_from_utf8())
-	return parsed if parsed is Dictionary else {"error": "database unavailable"}
+	return _profile_response(response[0],response[1],response[3])
+
+func _profile_response(result: int, status: int, body: PackedByteArray) -> Dictionary:
+	# The local service uses 400 for domain errors and 503 for database failures.
+	var unavailable := {"error":"database unavailable"}
+	if result != HTTPRequest.RESULT_SUCCESS or status not in [200,400] or body.is_empty():
+		return unavailable
+	var parser := JSON.new()
+	if parser.parse(body.get_string_from_utf8()) != OK or not parser.data is Dictionary:
+		return unavailable
+	if status == 400:
+		return {"error":parser.data.error} if parser.data.get("error") is String else unavailable
+	return parser.data
 
 func _save_profile_result(room: Dictionary) -> void:
 	var seats = []
